@@ -1,0 +1,55 @@
+# FOCI (IROS 2025) -- headless replication image: Stonehenge planning benchmark.
+#
+# The upstream ./Dockerfile needs the licensed HSL MA27 sources (COPY coinhsl), so it
+# cannot be built without a licence. This image instead installs the pinned
+# requirements.txt (CasADi 3.7.2 wheel with IPOPT + MUMPS, NVIDIA Warp 1.10.0, OMPL 1.7.0)
+# and uses IPOPT's free MUMPS linear solver in place of MA27.
+#
+# The Stonehenge Gaussian splat (Git LFS, 34 MB, 138,829 Gaussians) is fetched at build
+# time from GitHub's LFS media endpoint and checked against the LFS pointer's sha256.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t osrr/leggedrobotics__foci:demo .
+# Run the GPU benchmark (Warp collision functor on CUDA, default):
+#   docker run --rm --gpus all --cpus=3 osrr/leggedrobotics__foci:demo
+# CPU-only (Warp runs its kernels on the CPU; much slower):
+#   docker run --rm --cpus=3 -e NVIDIA_VISIBLE_DEVICES=void -e FOCI_DEVICE=cpu \
+#     -e FOCI_REPEATS=1 osrr/leggedrobotics__foci:demo
+# Environment variables: FOCI_SPLAT, FOCI_DEVICE (cuda|cpu), FOCI_ROBOT (1g|3g), FOCI_XY_LIMITS (0|1),
+#   FOCI_REPEATS [3], FOCI_LINEAR_SOLVER [mumps], FOCI_OUT_DIR [tempfile dir].
+FROM python:3.10-slim-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MAKEFLAGS=-j3
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       git curl ca-certificates libgomp1 libgl1 libglib2.0-0 libx11-6 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+COPY requirements.txt /tmp/requirements.txt
+# The editable urdf2casadi line points at an empty gitlink in this repo; install the
+# same pinned commit as a regular package instead.
+RUN grep -v '^-e ' /tmp/requirements.txt > /tmp/requirements.nogit.txt \
+    && pip install -r /tmp/requirements.nogit.txt \
+    && pip install "git+https://github.com/mahaarbo/urdf2casadi.git@36886aa977c171fe68aaaad31191c8abfa961302"
+
+# Stonehenge splat from Git LFS (a plain clone only has the 133-byte pointer).
+ARG STONEHENGE_URL=https://media.githubusercontent.com/media/leggedrobotics/foci/0e38d7e/data/stonehenge.ply
+ARG STONEHENGE_SHA256=b81e2505eecc6f84977f54af0b08010a0bf2d73077ed6f97eccc2a235fe28ce7
+RUN mkdir -p /opt/foci_data \
+    && curl -fsSL --retry 3 -o /opt/foci_data/stonehenge.ply "${STONEHENGE_URL}" \
+    && echo "${STONEHENGE_SHA256}  /opt/foci_data/stonehenge.ply" | sha256sum -c -
+
+COPY . /workspace
+
+RUN useradd -m -u 1000 foci && chown -R foci:foci /workspace
+USER foci
+ENV FOCI_SPLAT=/opt/foci_data/stonehenge.ply \
+    PYTHONPATH=/workspace \
+    PYTHONUNBUFFERED=1
+
+CMD ["python3", "docker/demo/stonehenge_benchmark.py"]
